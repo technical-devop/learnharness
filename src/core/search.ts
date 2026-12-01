@@ -28,13 +28,16 @@ export interface SearchHit {
 }
 
 /** Search engines in automatic preference order. Keep existing preferences
- * stable when adding an engine: an explicit pin always wins. */
+ *  stable when adding an engine: an explicit pin always wins. SearXNG is
+ *  keyless — it is live only when its explicit endpoint URL is configured,
+ *  and it stays last so it never displaces an existing keyed engine. */
 export const SEARCH_ENGINES = [
 	{ id: "tavily", label: "Tavily", envVar: "TAVILY_API_KEY" },
 	{ id: "brave", label: "Brave", envVar: "BRAVE_API_KEY" },
 	{ id: "exa", label: "Exa", envVar: "EXA_API_KEY" },
 	{ id: "firecrawl", label: "Firecrawl", envVar: "FIRECRAWL_API_KEY" },
 	{ id: "ollama", label: "Ollama", envVar: "OLLAMA_API_KEY" },
+	{ id: "searxng", label: "SearXNG", envVar: null },
 ] as const;
 
 export type SearchEngineId = (typeof SEARCH_ENGINES)[number]["id"];
@@ -42,6 +45,29 @@ export type SearchEngineId = (typeof SEARCH_ENGINES)[number]["id"];
 /** The read/write guards' membership check (settings record + PUT body). */
 export function isSearchEngineId(value: unknown): value is SearchEngineId {
 	return SEARCH_ENGINES.some((engine) => engine.id === value);
+}
+
+/**
+ * Normalize an explicitly configured SearXNG endpoint. Admin configuration,
+ * not model input: private/tailnet hosts are allowed because the user chose
+ * the URL, but credentials, non-HTTP schemes, query strings and fragments are
+ * rejected. The search route is appended by the adapter, so the stored value
+ * is a base URL. Returns null for anything invalid/empty.
+ */
+export function normalizeSearchEndpoint(value: unknown): string | null {
+	if (typeof value !== "string") return null;
+	const raw = value.trim();
+	if (!raw) return null;
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		return null;
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+	if (url.username || url.password) return null;
+	if (url.search || url.hash) return null;
+	return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
 /** A live search engine: an id (for status/labels) + one operation. The

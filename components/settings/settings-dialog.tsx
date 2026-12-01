@@ -27,6 +27,7 @@ import {
 	useContext,
 	useEffect,
 	useId,
+	useLayoutEffect,
 	useRef,
 	useState,
 	type ReactElement,
@@ -151,6 +152,27 @@ export function useSettingsDialog() {
 	return useContext(DialogContext);
 }
 
+/** While Settings is open, clip horizontal document overflow so the
+ *  background home surface (composer/model controls) cannot create a
+ *  document-level horizontal scrollbar behind the modal. Only the two
+ *  inline `overflow-x` values are touched; prior values are restored when
+ *  the dialog closes or unmounts. Vertical scrolling and portaled nested
+ *  dialogs/menus keep their own locks. */
+function useSettingsDocumentOverflowClamp() {
+	useLayoutEffect(() => {
+		if (typeof document === "undefined") return;
+		const roots = [document.documentElement, document.body];
+		const previous = roots.map((element) => element.style.overflowX);
+		for (const element of roots) element.style.overflowX = "clip";
+		return () => {
+			roots.forEach((element, index) => {
+				// A newer owner may have replaced our value; never clobber it.
+				if (element.style.overflowX === "clip") element.style.overflowX = previous[index] ?? "";
+			});
+		};
+	}, []);
+}
+
 function SettingsDialog({
 	onClose,
 	initialSection,
@@ -165,6 +187,7 @@ function SettingsDialog({
 	/** The keys-section row to unfold (see DialogContext above). */
 	initialRow: string | null;
 }) {
+	useSettingsDocumentOverflowClamp();
 	// Keep the original visual frame and plain dim backdrop. The shared
 	// untransformed boundary also contains this modal's portaled menus.
 	return <SettingsDialogBody onClose={onClose} initialSection={initialSection}
@@ -436,22 +459,24 @@ export function SettingsDialogBody({
 					</Hint>
 			</header>
 
-			<div className="flex min-h-0 flex-1">
+			<div className="flex min-h-0 flex-1 max-sm:flex-col">
 				{/* Left nav — mono labels and theme-inherited decorative icons,
-					    active = bg-accent. */}
+					    active = bg-accent. Below `sm` the rail wraps above the
+					    content so the fixed 192px column cannot starve the
+					    section controls on phones. */}
 				<nav
 					aria-label="Settings sections"
 					data-testid="settings-nav"
-					className="flex min-h-0 w-48 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border p-2"
+					className="flex min-h-0 w-48 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border p-2 max-sm:w-full max-sm:flex-row max-sm:flex-wrap max-sm:overflow-visible max-sm:border-r-0 max-sm:border-b"
 				>
 					{navSections.map((s, index) => (
-						<div key={s.id} className="shrink-0">
-							{index === SECTIONS.length && <hr className="my-2 border-border" />}
+						<div key={s.id} className="shrink-0 max-sm:contents">
+							{index === SECTIONS.length && <hr className="my-2 border-border max-sm:hidden" />}
 							<button
 								type="button"
 								data-testid={`settings-nav-${s.id}`}
 								aria-current={selected === s.id}
-								className={`flex w-full items-center gap-2 break-words rounded-sm px-3 py-1.5 text-left font-ui text-sm transition-colors ${
+								className={`flex w-full items-center gap-2 break-words rounded-sm px-3 py-1.5 text-left font-ui text-sm transition-colors max-sm:w-auto max-sm:whitespace-nowrap ${
 									selected === s.id
 										? "bg-accent text-foreground"
 										: "text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -461,7 +486,7 @@ export function SettingsDialogBody({
 								{s.icon && <s.icon aria-hidden="true" focusable="false" className="size-3.5 shrink-0" />}
 								<span className="min-w-0">{s.label}</span>
 							</button>
-							{s.id === "plugins" && <hr className="my-2 border-border" />}
+							{s.id === "plugins" && <hr className="my-2 border-border max-sm:hidden" />}
 						</div>
 					))}
 				</nav>

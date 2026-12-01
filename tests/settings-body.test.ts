@@ -103,6 +103,39 @@ describe("parseAgentSettingsBody", () => {
 		assert.equal(parseAgentSettingsBody({ search: { engine: 1 } }).ok, false);
 	});
 
+	it("search: accepts and normalizes a keyless SearXNG endpoint, preserving it independently", () => {
+		const searx = parseAgentSettingsBody({
+			search: { engine: "searxng", endpoint: " https://searxng.example.org/base/ " },
+		});
+		assert.ok(searx.ok);
+		assert.deepEqual(searx.settings.search, {
+			engine: "searxng",
+			endpoint: "https://searxng.example.org/base",
+		});
+		const endpointOnly = parseAgentSettingsBody({ search: { endpoint: "http://10.0.0.5:8080" } });
+		assert.ok(endpointOnly.ok);
+		assert.deepEqual(endpointOnly.settings.search, { endpoint: "http://10.0.0.5:8080" });
+		const engineSwitch = parseAgentSettingsBody({ search: { engine: "brave", endpoint: "https://searxng.example.org" } });
+		assert.ok(engineSwitch.ok);
+		assert.deepEqual(engineSwitch.settings.search, {
+			engine: "brave",
+			endpoint: "https://searxng.example.org",
+		});
+		const cleared = parseAgentSettingsBody({ search: { engine: "searxng", endpoint: null } });
+		assert.ok(cleared.ok);
+		assert.deepEqual(cleared.settings.search, { engine: "searxng" });
+		for (const endpoint of [
+			"ftp://searxng.example.org",
+			"https://user:pass@searxng.example.org",
+			"https://searxng.example.org/?token=secret",
+			"https://searxng.example.org/#frag",
+			"not a url",
+			42,
+		]) {
+			assert.equal(parseAgentSettingsBody({ search: { endpoint } }).ok, false, String(endpoint));
+		}
+	});
+
 	it("graphTools: strict object subsection, enabled boolean when present — wave 7, 2026-09-23", () => {
 		const off = parseAgentSettingsBody({ graphTools: { enabled: false } });
 		assert.ok(off.ok);

@@ -34,7 +34,7 @@ import { AUTH_PROVIDER_KEYS } from "./auth-keys.ts";
 import { CLAUDE_CODE_PROVIDER } from "./contracts/claude-code.ts";
 import type { ModelRole } from "../../config.ts";
 import type { ChatSettings } from "./contracts/chat.ts";
-import { isSearchEngineId, type SearchEngineId } from "./search.ts";
+import { isSearchEngineId, normalizeSearchEndpoint, type SearchEngineId } from "./search.ts";
 import { isDictationLanguage, type DictationLanguage } from "./dictation.ts";
 import { parseFileAccessSettings, type FileAccessSettings } from "./file-access.ts";
 import { COLOR_OVERRIDE_KEYS, isThemeId, type AppearanceColorOverrides } from "./themes.ts";
@@ -364,8 +364,11 @@ export interface AgentSettings {
 	 *  never chooses an engine to make search work. An explicit choice only
 	 *  pins the preference (e.g. when BOTH keys are present); the chosen
 	 *  engine must still have its key, else search is honestly unavailable.
-	 *  Absent + no key = unavailable (no silent fallback, no default). */
-	search?: { engine?: SearchEngineId };
+	 *  Absent + no key = unavailable (no silent fallback, no default).
+	 *  SearXNG is keyless and uses an explicit endpoint URL instead. The
+	 *  endpoint is kept independently of `engine`, so switching engines does
+	 *  not erase the admin's configured instance. */
+	search?: { engine?: SearchEngineId; endpoint?: string };
 	/** Prober graph tools (wave 7, owner ruling 2026-09-23): read-only
 	 *  knowledge-graph views for the prober agent — a session list +
 	 *  per-session propositions with understanding levels. Its SUBJECT
@@ -797,10 +800,17 @@ function sanitizeAgent(raw: Record<string, unknown>): AgentSettings {
 	if (prompts) out.prompts = prompts;
 	// Search preference: lenient read side (an unknown engine id drops;
 	// the write side's parser is strict — a stale client can't brick the
-	// record, it just loses the pin and auto-detection resumes).
+	// record, it just loses the pin and auto-detection resumes). The
+	// SearXNG endpoint is independent of the pin and is normalized here so
+	// invalid disk values cannot reach the adapter.
 	if (raw.search !== null && typeof raw.search === "object" && !Array.isArray(raw.search)) {
-		const engine = (raw.search as Record<string, unknown>).engine;
-		if (isSearchEngineId(engine)) out.search = { engine };
+		const search = raw.search as Record<string, unknown>;
+		const engine = search.engine;
+		const endpoint = normalizeSearchEndpoint(search.endpoint);
+		const clean: { engine?: SearchEngineId; endpoint?: string } = {};
+		if (isSearchEngineId(engine)) clean.engine = engine;
+		if (endpoint) clean.endpoint = endpoint;
+		if (Object.keys(clean).length) out.search = clean;
 	}
 	// Prober graph tools (wave 7): its own agent-section subsection —
 	// lenient read side (a bad shape drops the key and the default ON

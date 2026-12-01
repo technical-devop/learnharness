@@ -13,7 +13,7 @@ Open **Settings → Providers** and configure a connection:
 
 Choose **Strong**, **Cheap**, and **Vision** models in Settings. There are no factory model selections. New sessions start with Strong; background roles use their assigned slots or role overrides. A model selected inside an existing session belongs to that session and does not change background-role choices.
 
-Optional web search supports Tavily, Brave, Exa, Firecrawl, and hosted Ollama search; configure a key for the engine you want to use. Research can still fetch known URLs without a search key. Dictation has its own service key below.
+Optional web search supports Tavily, Brave, Exa, Firecrawl, hosted Ollama search, and a self-hosted SearXNG instance; configure a key for a hosted engine, or a base URL for SearXNG (for example `https://searxng.example.org`). SearXNG is keyless and uses only the explicitly configured endpoint. Research can still fetch known URLs without a search key. Dictation has its own service key below.
 
 ## Start a session
 
@@ -66,6 +66,8 @@ Chats, graph records, settings, and credentials live on your machine. Packaged d
 API-key files sit beside `data`, not inside it. They are plaintext with restrictive file permissions, not an encrypted vault. Keep complete profiles private; do not share credential files or raw debug captures in bug reports.
 
 **Local storage does not mean local-only processing.** Configured models, subscription/CLI services, web research, and dictation can receive content. A local custom model is a separate setup choice, not an offline guarantee for other enabled services.
+
+A SearXNG endpoint can be a private or tailnet address because you configure it explicitly. Only that base URL is contacted; redirects are refused, URL credentials are rejected, and responses and result fields are bounded. Browser same-origin rules are not authentication: protect the SearXNG instance itself and treat access to this machine as access to the configured endpoint. If you expose the LearnHarness server beyond loopback, anyone who can reach it can configure that endpoint and make the server contact private addresses; restrict access independently with a loopback bind, firewall, or authenticating reverse proxy.
 
 Click the context/cost row beneath the composer for Session stats. Dollar figures estimate known API costs; subscription, CLI, and custom-endpoint usage are not treated as free. See [context, caching, and costs](compaction-accounting.md) for the details.
 

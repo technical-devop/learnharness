@@ -56,3 +56,7 @@ Out of scope:
 - attacks that already require running code as your OS user;
 - bugs in third-party model or service providers themselves (report those to the provider);
 - automated scanner output without a demonstrated impact on LearnHarness.
+
+## Network exposure
+
+The browser-only API guard checks the Host and refuses cross-site writes, but it is not user authentication. Same-origin is also not authentication: a non-browser client can set or omit those headers. If you expose the LearnHarness server beyond loopback, untrusted clients can change settings and ask the server to contact private or tailnet endpoints such as a self-hosted SearXNG instance. Restrict access independently — bind to loopback, use a firewall, or put an authenticating reverse proxy in front — and protect the configured upstream services themselves.

@@ -9,7 +9,7 @@ import { SEARCH_ENGINES, type SearchEngineId } from "../src/core/search.ts";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lh-search-expansion-"));
 process.env.LH_DATA_DIR = path.join(dir, "data");
 process.env.LH_AUTH_FILE = path.join(dir, "auth.json");
-for (const { envVar } of SEARCH_ENGINES) delete process.env[envVar];
+for (const { envVar } of SEARCH_ENGINES) if (envVar) delete process.env[envVar];
 const { saveKey, deleteKey, keyStatuses } = await import("../src/server/keys.ts");
 const { writeSettings, readSettings } = await import("../src/store/settings.ts");
 const { searchStatus, searchProvider } = await import("../src/server/search.ts");
@@ -17,12 +17,12 @@ const realFetch = globalThis.fetch;
 
 beforeEach(() => {
 	globalThis.fetch = async () => { throw new Error("unexpected external request"); };
-	for (const { envVar } of SEARCH_ENGINES) deleteKey(envVar);
+	for (const { envVar } of SEARCH_ENGINES) if (envVar) deleteKey(envVar);
 	writeSettings({ version: 1 });
 });
 after(() => {
 	globalThis.fetch = realFetch;
-	for (const { envVar } of SEARCH_ENGINES) delete process.env[envVar];
+	for (const { envVar } of SEARCH_ENGINES) if (envVar) delete process.env[envVar];
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -77,18 +77,39 @@ for (const { id, envVar, url, header, prefix, payload } of engines) {
 	});
 }
 
-it("all five saved keys follow the approved Automatic order as keys are removed", () => {
-	for (const { id, envVar } of SEARCH_ENGINES) {
+it("all five keyed engines follow the approved Automatic order as keys are removed", () => {
+	const keyed = SEARCH_ENGINES.filter((engine) => engine.envVar !== null);
+	for (const { id, envVar } of keyed) {
 		const fake = id === "tavily" ? "tvly-fake-key-1234567890" : id === "firecrawl" ? "fc-fake-key-1234567890" : `${id}-fake-key-1234567890`;
-		assert.equal(saveKey(envVar, fake).ok, true);
+		assert.equal(saveKey(envVar!, fake).ok, true);
 	}
-	for (const { id, envVar } of SEARCH_ENGINES) {
+	for (const { id, envVar } of keyed) {
 		assert.equal(searchStatus().engine, id);
 		assert.equal(searchProvider()?.id, id);
-		deleteKey(envVar);
+		deleteKey(envVar!);
 	}
 	assert.equal(searchStatus().available, false);
 	assert.equal(searchProvider(), null);
+});
+
+it("a SearXNG endpoint is live without a key and only the configured endpoint is contacted", async () => {
+	const endpoint = "https://searxng.example.org";
+	writeSettings({ version: 1, agent: { search: { engine: "searxng", endpoint } } });
+	assert.equal(searchStatus().engine, "searxng");
+	assert.equal(searchProvider()?.id, "searxng");
+	const urls: string[] = [];
+	globalThis.fetch = async (input) => {
+		urls.push(String(input));
+		return Response.json({ results: [{ title: "Example", url: "https://example.com", content: "ok" }] });
+	};
+	assert.deepEqual(await searchProvider()!.search("evidence", 1), [
+		{ title: "Example", url: "https://example.com", snippet: "ok" },
+	]);
+	assert.equal(urls.length, 1);
+	assert.equal(new URL(urls[0]!).origin, endpoint);
+	writeSettings({ version: 1, agent: { search: { engine: "brave", endpoint } } });
+	assert.equal(searchStatus().available, false, "switching engines keeps the endpoint but a missing Brave key does not fall back");
+	assert.equal(readSettings()?.agent?.search?.endpoint, endpoint);
 });
 
 it("a configured later engine does not become a network-error fallback", async () => {

@@ -11,8 +11,8 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { resolveSearchEngineFor, tavilyProvider, braveProvider, exaProvider, firecrawlProvider, ollamaProvider } from "../src/server/search.ts";
-import { SEARCH_ENGINES, isSearchEngineId, type SearchEngineId } from "../src/core/search.ts";
+import { resolveSearchEngineFor, tavilyProvider, braveProvider, exaProvider, firecrawlProvider, ollamaProvider, searxngProvider, testSearxngConnection } from "../src/server/search.ts";
+import { SEARCH_ENGINES, isSearchEngineId, normalizeSearchEndpoint, type SearchEngineId } from "../src/core/search.ts";
 
 describe("resolveSearchEngineFor (the auto-detect decision)", () => {
 	it("no keys: honestly unavailable, no default", () => {
@@ -104,6 +104,42 @@ describe("resolveSearchEngineFor (the auto-detect decision)", () => {
 		});
 		assert.equal(pinned.engine, "firecrawl");
 		assert.match(pinned.reason, /chosen/);
+	});
+
+	it("SearXNG is keyless, configured by an explicit endpoint, and stays last", () => {
+		const keyOnly = resolveSearchEngineFor(undefined, { tavily: "tavily-key" }, "https://searxng.example.org");
+		assert.equal(keyOnly.engine, "tavily", "an existing keyed engine keeps precedence");
+		const auto = resolveSearchEngineFor(undefined, {}, "https://searxng.example.org");
+		assert.equal(auto.available, true);
+		assert.equal(auto.engine, "searxng");
+		assert.equal(auto.key, null);
+		assert.match(auto.reason, /configured endpoint/);
+		const pinned = resolveSearchEngineFor("searxng", { tavily: "tavily-key" }, "https://searxng.example.org");
+		assert.equal(pinned.engine, "searxng");
+		assert.match(pinned.reason, /chosen/);
+		const missing = resolveSearchEngineFor("searxng", { tavily: "tavily-key" });
+		assert.equal(missing.available, false);
+		assert.equal(missing.engine, null);
+		assert.match(missing.reason, /endpoint URL is missing/);
+	});
+});
+
+describe("normalizeSearchEndpoint", () => {
+	it("accepts an explicit http(s) base URL, including private/tailnet hosts", () => {
+		assert.equal(normalizeSearchEndpoint(" https://searxng.example.org/ "), "https://searxng.example.org");
+		assert.equal(normalizeSearchEndpoint("http://10.0.0.5:8080/searxng/"), "http://10.0.0.5:8080/searxng");
+		assert.equal(normalizeSearchEndpoint("http://[fd7a:115c:a1e0::1]:8080"), "http://[fd7a:115c:a1e0::1]:8080");
+	});
+	it("rejects credentials, non-http schemes, query strings, fragments, and junk", () => {
+		for (const value of [
+			"https://user:pass@searxng.example.org",
+			"https://user@searxng.example.org",
+			"ftp://searxng.example.org",
+			"file:///etc/passwd",
+			"https://searxng.example.org/?token=secret",
+			"https://searxng.example.org/#frag",
+			"", "   ", "not a url", null, 42,
+		]) assert.equal(normalizeSearchEndpoint(value), null, String(value));
 	});
 });
 
@@ -283,19 +319,218 @@ describe("ollamaProvider (hosted search only)", () => {
 		]);
 		assert.equal("fetchPage" in provider, false);
 	});
+
+	it("keeps the prior unbounded title/URL behavior for non-SearXNG engines", async () => {
+		const title = "T".repeat(1_000);
+		const url = `https://example.com/${"u".repeat(2_100)}`;
+		const provider = ollamaProvider("ollama-fake-key-123456", stubFetch({ results: [{ title, url, content: "snippet" }] }, () => {}));
+		const [hit] = await provider.search("q", 5);
+		assert.equal(hit!.title, title, "non-SearXNG titles are not clipped");
+		assert.equal(hit!.url, url, "non-SearXNG URLs are not dropped");
+	});
 });
 
-describe("five-engine catalog and resolution", () => {
+describe("searxngProvider (explicit admin endpoint)", () => {
+	it("GETs <endpoint>/search with q + format=json, refuses redirects, and maps bounded hits", async () => {
+		const provider = searxngProvider("https://searxng.example.org/base/", stubFetch({ results: [
+			{ title: "Example", url: "https://example.com/a", content: "line1\nline2" },
+			{ title: "No URL", content: "dropped" },
+			{ title: "Bad scheme", url: "javascript:alert(1)" },
+			null,
+		] }, (url, init) => {
+			const parsed = new URL(url);
+			assert.equal(parsed.origin, "https://searxng.example.org");
+			assert.equal(parsed.pathname, "/base/search");
+			assert.equal(parsed.searchParams.get("q"), "test query");
+			assert.equal(parsed.searchParams.get("format"), "json");
+			assert.equal(parsed.searchParams.get("safesearch"), null, "the instance's own safesearch default is respected");
+			assert.equal(init.redirect, "manual");
+			assert.ok(init.signal);
+			assert.equal((init.headers as Record<string, string>).accept, "application/json");
+		}));
+		assert.deepEqual(await provider.search("test query", 5), [
+			{ title: "Example", url: "https://example.com/a", snippet: "line1 line2" },
+		]);
+	});
+
+	it("bounds result rows to the requested count and the adapter ceiling", async () => {
+		const rows = Array.from({ length: 30 }, (_, index) => ({ title: `t${index}`, url: `https://example.com/${index}`, content: "x".repeat(700) }));
+		const provider = searxngProvider("https://searxng.example.org", stubFetch({ results: rows }, () => {}));
+		const five = await provider.search("q", 5);
+		assert.equal(five.length, 5);
+		assert.equal(five[0]!.snippet.length, 500);
+		const many = await provider.search("q", 200);
+		assert.equal(many.length, 20, "the adapter ceiling bounds the mapped rows");
+		const zero = await provider.search("q", 0);
+		assert.equal(zero.length, 1, "count is floored to at least one result");
+	});
+
+	it("rejects redirects, non-OK statuses, malformed JSON/envelopes, and oversized bodies without echoing secrets", async () => {
+		const endpoint = "https://searxng.example.org";
+		const redirect = searxngProvider(endpoint, async () => new Response("moved", { status: 302, headers: { location: "https://elsewhere.example" } }));
+		await assert.rejects(redirect.search("q", 5), /SearXNG search API 302: redirects are not followed/);
+		for (const status of [401, 403, 429, 500]) {
+			const provider = searxngProvider(endpoint, async () => new Response("secret-response-body", { status }));
+			await assert.rejects(provider.search("q", 5), { message: `SearXNG search API ${status}` });
+		}
+		for (const invalid of ["not json", JSON.stringify(null), JSON.stringify({}), JSON.stringify({ results: null })]) {
+			const provider = searxngProvider(endpoint, async () => new Response(invalid));
+			await assert.rejects(provider.search("q", 5), { message: "SearXNG search API returned an invalid response" });
+		}
+		const oversized = searxngProvider(endpoint, async () =>
+			new Response(JSON.stringify({ results: [{ url: "https://example.com", content: "x".repeat(2 * 1024 * 1024) }] })));
+		await assert.rejects(oversized.search("q", 5), /SearXNG search API response is too large/);
+	});
+
+	it("bounds each title and URL and the aggregate mapped output", async () => {
+		const endpoint = "https://searxng.example.org";
+		const longTitle = searxngProvider(endpoint, stubFetch({
+			results: [{ title: "T".repeat(1_000), url: "https://example.com/title", content: "x" }],
+		}, () => {}));
+		const [titled] = await longTitle.search("q", 5);
+		assert.equal(titled!.title.length, 300);
+
+		const longUrl = searxngProvider(endpoint, stubFetch({
+			results: [{ title: "too long", url: `https://example.com/${"u".repeat(2_100)}` }],
+		}, () => {}));
+		assert.deepEqual(await longUrl.search("q", 5), [], "an overlong URL is dropped, never truncated into a broken source");
+
+		const rows = Array.from({ length: 20 }, (_, index) => ({
+			title: `row-${index}`,
+			url: `https://example.com/${index}/${"u".repeat(1_900)}`,
+			content: "s".repeat(700),
+		}));
+		const provider = searxngProvider(endpoint, stubFetch({ results: rows }, () => {}));
+		const hits = await provider.search("q", 20);
+		const aggregate = hits.reduce((total, hit) => total + hit.title.length + hit.url.length + hit.snippet.length, 0);
+		assert.ok(hits.length > 0 && hits.length < 20, "the aggregate ceiling stops mapping before the row ceiling");
+		assert.ok(aggregate <= 32 * 1024, `aggregate ${aggregate}`);
+	});
+
+	it("cancels the response body on early non-OK, redirect and declared-oversize responses", async () => {
+		const endpoint = "https://searxng.example.org";
+		const cancellable = (status: number, headers: Record<string, string> = {}) => {
+			let cancelled = 0;
+			const body = new ReadableStream({
+				start(controller) { controller.enqueue(new TextEncoder().encode("secret-body")); },
+				cancel() { cancelled += 1; },
+			});
+			return { response: new Response(body, { status, headers }), cancelled: () => cancelled };
+		};
+
+		const denied = cancellable(403);
+		await assert.rejects(searxngProvider(endpoint, async () => denied.response).search("q", 5), { message: "SearXNG search API 403" });
+		assert.equal(denied.cancelled(), 1, "non-OK bodies are released");
+
+		const redirect = cancellable(302, { location: "https://elsewhere.example" });
+		await assert.rejects(searxngProvider(endpoint, async () => redirect.response).search("q", 5), /redirects are not followed/);
+		assert.equal(redirect.cancelled(), 1, "redirect bodies are released");
+
+		const declared = cancellable(200, { "content-length": String(2 * 1024 * 1024 + 1) });
+		await assert.rejects(searxngProvider(endpoint, async () => declared.response).search("q", 5), /response is too large/);
+		assert.equal(declared.cancelled(), 1, "declared-oversize bodies are released without reading");
+	});
+
+	it("returns promptly when cancel never settles or rejects on early status, declared size and streamed oversize", async () => {
+		const endpoint = "https://searxng.example.org";
+		const oversize = 2 * 1024 * 1024 + 1;
+		const settled = (promise: Promise<unknown>) => Promise.race([
+			promise,
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("search did not settle promptly")), 250)),
+		]);
+		const body = (onCancel: () => Promise<void> | void, chunk?: Uint8Array) => new ReadableStream({
+			start(controller) {
+				if (chunk) controller.enqueue(chunk);
+			},
+			cancel: onCancel,
+		});
+		const cases: Array<{ label: string; response: () => Response; expected: RegExp }> = [
+			{
+				label: "nonresolving cancel on 302",
+				response: () => new Response(body(() => new Promise<void>(() => {})), { status: 302, headers: { location: "https://elsewhere.example" } }),
+				expected: /redirects are not followed/,
+			},
+			{
+				label: "rejecting cancel on 302",
+				response: () => new Response(body(() => Promise.reject(new Error("cancel failed"))), { status: 302 }),
+				expected: /redirects are not followed/,
+			},
+			{
+				label: "nonresolving cancel on declared oversize",
+				response: () => new Response(body(() => new Promise<void>(() => {})), { status: 200, headers: { "content-length": String(oversize) } }),
+				expected: /response is too large/,
+			},
+			{
+				label: "rejecting cancel on declared oversize",
+				response: () => new Response(body(() => Promise.reject(new Error("cancel failed"))), { status: 200, headers: { "content-length": String(oversize) } }),
+				expected: /response is too large/,
+			},
+			{
+				label: "nonresolving cancel on streamed oversize",
+				response: () => new Response(body(() => new Promise<void>(() => {}), new Uint8Array(oversize)), { status: 200 }),
+				expected: /response is too large/,
+			},
+			{
+				label: "rejecting cancel on streamed oversize",
+				response: () => new Response(body(() => Promise.reject(new Error("cancel failed")), new Uint8Array(oversize)), { status: 200 }),
+				expected: /response is too large/,
+			},
+		];
+		for (const { label, response, expected } of cases) {
+			const provider = searxngProvider(endpoint, async () => response());
+			await assert.rejects(settled(provider.search("q", 5)), expected, label);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	});
+
+	it("replaces raw fetch and stream exceptions with fixed sanitized errors", async () => {
+		const endpoint = "https://searxng.example.org";
+		const secret = "injected-secret-token-123";
+		const fetchFailure = searxngProvider(endpoint, async () => { throw new Error(`fetch failed: ${secret}`); });
+		await assert.rejects(fetchFailure.search("q", 5), (error: Error) =>
+			error.message === "SearXNG search API request failed" && !error.message.includes(secret));
+
+		const brokenStream = new ReadableStream({ start(controller) { controller.error(new Error(`stream failed: ${secret}`)); } });
+		const streamFailure = searxngProvider(endpoint, async () => new Response(brokenStream));
+		await assert.rejects(streamFailure.search("q", 5), (error: Error) =>
+			error.message === "SearXNG search API response could not be read" && !error.message.includes(secret));
+
+		const connectionSecret = "connection-secret-token-456";
+		const fetchTest = await testSearxngConnection(endpoint, async () => { throw new Error(`fetch failed: ${connectionSecret}`); });
+		assert.deepEqual(fetchTest, { ok: false, error: "SearXNG search API request failed" });
+		assert.ok(!JSON.stringify(fetchTest).includes(connectionSecret));
+
+		const brokenTestStream = new ReadableStream({ start(controller) { controller.error(new Error(`stream failed: ${connectionSecret}`)); } });
+		const streamTest = await testSearxngConnection(endpoint, async () => new Response(brokenTestStream));
+		assert.deepEqual(streamTest, { ok: false, error: "SearXNG search API response could not be read" });
+		assert.ok(!JSON.stringify(streamTest).includes(connectionSecret));
+	});
+
+	it("connection test reports sanitized success/failure", async () => {
+		assert.deepEqual(await testSearxngConnection("https://searxng.example.org", stubFetch({ results: [] }, () => {})), { ok: true });
+		const failed = await testSearxngConnection("https://searxng.example.org", async () => new Response("secret-response-body", { status: 403 }));
+		assert.deepEqual(failed, { ok: false, error: "SearXNG search API 403" });
+	});
+
+	it("never uses a model-supplied URL — the adapter's only input is the configured endpoint", () => {
+		const provider = searxngProvider("https://searxng.example.org");
+		assert.equal(provider.id, "searxng");
+		assert.equal("endpoint" in provider, false);
+	});
+});
+
+describe("six-engine catalog and resolution", () => {
 	it("pins the approved Automatic order independently of table-driven tests", () => {
-		assert.deepEqual(SEARCH_ENGINES.map(({ id }) => id), ["tavily", "brave", "exa", "firecrawl", "ollama"]);
+		assert.deepEqual(SEARCH_ENGINES.map(({ id }) => id), ["tavily", "brave", "exa", "firecrawl", "ollama", "searxng"]);
 		assert.equal(isSearchEngineId("chatgpt"), false);
 		assert.equal(isSearchEngineId("deepseek"), false);
 		for (const value of [null, {}, 1, "", "toString"]) assert.equal(isSearchEngineId(value), false);
 	});
 
 	it("resolves every combination of configured keys without changing precedence", () => {
-		for (let mask = 0; mask < 2 ** SEARCH_ENGINES.length; mask++) {
-			const configured = SEARCH_ENGINES.filter((_, index) => mask & (1 << index));
+		const keyed = SEARCH_ENGINES.filter((engine) => engine.envVar !== null);
+		for (let mask = 0; mask < 2 ** keyed.length; mask++) {
+			const configured = keyed.filter((_, index) => mask & (1 << index));
 			const keys = Object.fromEntries(configured.map(({ id }) => [id, `fake-${id}`]));
 			const result = resolveSearchEngineFor(undefined, keys);
 			assert.equal(result.engine, configured[0]?.id ?? null, `key mask ${mask}`);
@@ -303,15 +538,17 @@ describe("five-engine catalog and resolution", () => {
 		}
 	});
 
-	for (const { id, envVar } of SEARCH_ENGINES) {
+	for (const { id, envVar } of SEARCH_ENGINES.filter((engine) => engine.envVar !== null)) {
 		it(`${id}: an explicit pin wins, but a missing pinned key never falls back`, () => {
-			const keys: Partial<Record<SearchEngineId, string>> = Object.fromEntries(SEARCH_ENGINES.map(({ id }) => [id, `fake-${id}`]));
+			const keys: Partial<Record<SearchEngineId, string>> = Object.fromEntries(
+				SEARCH_ENGINES.filter((engine) => engine.envVar !== null).map(({ id }) => [id, `fake-${id}`]),
+			);
 			assert.equal(resolveSearchEngineFor(id, keys).engine, id);
 			delete keys[id];
 			const missing = resolveSearchEngineFor(id, keys);
 			assert.equal(missing.available, false);
 			assert.equal(missing.engine, null);
-			assert.ok(missing.reason.includes(envVar));
+			assert.ok(missing.reason.includes(envVar!));
 		});
 	}
 });

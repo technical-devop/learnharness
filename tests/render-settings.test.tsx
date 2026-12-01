@@ -85,6 +85,16 @@ describe("SettingsDialog (the designed surface, SSR)", () => {
 		}
 	});
 
+	it("phone widths stack the section rail above the content column", () => {
+		const { document } = parseHTML(renderToStaticMarkup(<SettingsDialogBody onClose={() => {}} />));
+		const nav = document.querySelector<HTMLElement>('[data-testid="settings-nav"]')!;
+		assert.ok(nav.classList.contains("w-48"), "the approved desktop rail width is preserved");
+		assert.ok(nav.classList.contains("max-sm:w-full"));
+		assert.ok(nav.classList.contains("max-sm:flex-row"));
+		assert.ok(nav.classList.contains("max-sm:flex-wrap"));
+		assert.ok(document.querySelector('[data-testid="settings-nav-keys"]')!.classList.contains("max-sm:w-auto"));
+	});
+
 	it("the dialog frame: role=dialog + the ✕ + the six-section nav, Providers first and General last", () => {
 		const html = renderToStaticMarkup(<SettingsDialogBody onClose={() => {}} />);
 		assert.ok(html.includes('role="dialog"'));

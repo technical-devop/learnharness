@@ -156,3 +156,35 @@ it("same-instance Settings retarget synchronously invalidates an older pending o
 	assert.equal(f.controller().isOpeningCurrent(intent), false);
 	assert.equal(f.settingsReads(), 1);
 });
+
+it("clips horizontal document overflow only while Settings is open and restores prior inline values", async () => {
+	const f = fixture();
+	const html = document.documentElement;
+	const body = document.body;
+	html.style.overflowX = "auto";
+	body.style.overflowX = "scroll";
+	await f.mount();
+	assert.equal(html.style.overflowX, "auto", "closed Settings leaves the document untouched");
+	assert.equal(body.style.overflowX, "scroll");
+
+	await f.open();
+	assert.equal(html.style.overflowX, "clip");
+	assert.equal(body.style.overflowX, "clip");
+
+	await f.child("nested");
+	assert.equal(html.style.overflowX, "clip", "a nested dialog keeps Settings' clamp");
+	await f.escape();
+	assert.equal(byTest("settings-dialog").isConnected, true);
+	assert.equal(html.style.overflowX, "clip");
+
+	await f.escape();
+	assert.equal(document.querySelector('[data-testid="settings-dialog"]'), null);
+	assert.equal(html.style.overflowX, "auto", "closing restores the prior inline value");
+	assert.equal(body.style.overflowX, "scroll");
+
+	await f.open();
+	assert.equal(html.style.overflowX, "clip");
+	await act(async () => { root?.unmount(); root = undefined; });
+	assert.equal(html.style.overflowX, "auto", "unmounting while open still restores");
+	assert.equal(body.style.overflowX, "scroll");
+});

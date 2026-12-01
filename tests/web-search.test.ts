@@ -29,7 +29,7 @@ describe("web_search on the injected port (web.ts)", () => {
 		assert.ok(web_search, "web_search is still exposed without a provider");
 		const out = await web_search!.execute!("c1", { query: "anything" });
 		const missing = "web_search is not available: no search engine is configured. " +
-			"Set a Tavily, Brave, Exa, Firecrawl, or Ollama search API key in settings. Report in your brief that web search is unavailable.";
+			"Set a Tavily, Brave, Exa, Firecrawl, or Ollama search API key, or a SearXNG endpoint URL, in settings. Report in your brief that web search is unavailable.";
 		assert.equal(out.details, missing);
 		assert.deepEqual(out.content, [{ type: "text", text: missing }]);
 		assert.notEqual(out.isError, true, "missing keys remain ordinary recoverable text, not a native error");
@@ -110,7 +110,7 @@ describe("web_search on the injected port (web.ts)", () => {
 
 describe("keyless researcher loop", () => {
 	it("sends the exact approved missing-credentials guidance in the researcher system prompt", async () => {
-		const approved = "If web_search reports that search is unavailable because credentials are missing, do not retry it with different queries. Use web_fetch when you have source URLs, and continue with any other available sources. If the missing search capability materially limits your work, state the limitation and the missing-key setup needed in your brief. Never invent search results or sources.";
+		const approved = "If web_search reports that search is unavailable because no engine is configured (a missing key or SearXNG endpoint), do not retry it with different queries. Use web_fetch when you have source URLs, and continue with any other available sources. If the missing search capability materially limits your work, state the limitation and the missing-key-or-SearXNG-endpoint setup needed in your brief. Never invent search results or sources.";
 		const faux = createFauxCore({});
 		faux.setResponses([(context) => {
 			const system = context.messages.find((m) => m.role === "system");

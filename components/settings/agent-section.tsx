@@ -66,6 +66,7 @@ import {
 	COMPACTION_THRESHOLD_FLOOR,
 	MODEL_SLOTS,
 	SEARCH_ENGINES,
+	normalizeSearchEndpoint,
 	resolveSettings,
 	isFileAccessFolder,
 	type AgentSettings,
@@ -249,18 +250,40 @@ export function composeSlotCacheRetention(models: ModelsSettings | undefined, sl
 }
 
 /** Compose: the search-engine preference. null = the explicit pin is
- *  REMOVED (auto-activation takes over — the schema's resting state).
- *  Pure — exported for tests. */
+ *  REMOVED (auto-activation takes over — the schema's resting state). The
+ *  SearXNG endpoint is INDEPENDENT of the pin: switching engines (or going
+ *  back to Automatic) never erases the configured instance URL. Pure —
+ *  exported for tests. */
 export function composeSearchEngine(
 	agent: AgentSettings | undefined,
 	engine: SearchEngineId | null,
 ): AgentSettings {
-	if (engine === null) {
-		if (!agent?.search) return { ...agent };
-		const { search: _drop, ...rest } = agent;
+	const search = { ...agent?.search };
+	if (engine === null) delete search.engine;
+	else search.engine = engine;
+	if (!search.engine && !search.endpoint) {
+		const { search: _drop, ...rest } = agent ?? {};
 		return { ...rest } as AgentSettings;
 	}
-	return { ...agent, search: { engine } };
+	return { ...agent, search };
+}
+
+/** Compose: the SearXNG endpoint URL. Empty clears it; the engine pin is
+ *  preserved. Normalization happens in the shared core helper (and again in
+ *  the settings route). Pure — exported for tests. */
+export function composeSearchEndpoint(
+	agent: AgentSettings | undefined,
+	endpoint: string | null,
+): AgentSettings {
+	const search = { ...agent?.search };
+	const normalized = normalizeSearchEndpoint(endpoint ?? "");
+	if (normalized) search.endpoint = normalized;
+	else delete search.endpoint;
+	if (!search.engine && !search.endpoint) {
+		const { search: _drop, ...rest } = agent ?? {};
+		return { ...rest } as AgentSettings;
+	}
+	return { ...agent, search };
 }
 
 /** Prompt sections in display order; Shared is deduplicated and last. */
@@ -402,6 +425,18 @@ export function AgentSection({
 	/** Which search engines have a key (/api/keys) — the no-keys-anywhere
 	 *  state grays the row; per-engine marks ride the menu rows. */
 	const [engineKeys, setEngineKeys] = useState<Partial<Record<SearchEngineId, boolean>>>({});
+	/** SearXNG connection test (explicit endpoint, keyless engine). The
+	 *  request identity fences stale successes/failures across overlapping
+	 *  clicks, endpoint/engine changes, and unmount. */
+	const [searchTest, setSearchTest] = useState<"idle" | "pending" | "ok" | "failed">("idle");
+	const [searchTestError, setSearchTestError] = useState<string | null>(null);
+	const [searchEndpointError, setSearchEndpointError] = useState<string | null>(null);
+	/** The visible draft while it differs from the committed record. The
+	 *  connection test must never probe an endpoint the field is not showing,
+	 *  so the button stays disabled until a save lands or the draft reverts. */
+	const [searchEndpointDraft, setSearchEndpointDraft] = useState<string | null>(null);
+	const searchTestSeq = useRef(0);
+	const searchTestRequest = useRef<{ id: number; controller: AbortController } | null>(null);
 	const [prompts, setPrompts] = useState<PromptView | null>(null);
 	const [promptListStatus, setPromptListStatus] = useState<"loading" | "ready" | "failed">("loading");
 	const promptRead = useRef<AbortController | null>(null);
@@ -480,7 +515,62 @@ export function AgentSection({
 	// the hint contradicted the trigger it sits under.
 	useEffect(() => {
 		refreshSearch();
+	}, [agent?.search?.engine, agent?.search?.endpoint]);
+
+	// Editing (before a commit lands) and any committed endpoint/engine change
+	// invalidate a previous success/failure: immediately hide the stale line
+	// and bump the identity + abort, so a deferred result from the old target
+	// can neither repaint the row nor interfere with a newer request.
+	const clearSearchTest = useCallback(() => {
+		searchTestSeq.current += 1;
+		searchTestRequest.current?.controller.abort();
+		searchTestRequest.current = null;
+		setSearchTest("idle");
+		setSearchTestError(null);
+	}, []);
+
+	useEffect(() => {
+		clearSearchTest();
+		return clearSearchTest;
+	}, [agent?.search?.endpoint, agent?.search?.engine, clearSearchTest]);
+
+	// Switching engines unmounts the endpoint field; its next mount shows the
+	// committed value, so a draft from the previous engine must not fence it.
+	useEffect(() => {
+		setSearchEndpointDraft(null);
+		setSearchEndpointError(null);
 	}, [agent?.search?.engine]);
+
+	const editSearchEndpoint = useCallback((value: string) => {
+		setSearchEndpointDraft(value);
+		setSearchEndpointError(null);
+		clearSearchTest();
+	}, [clearSearchTest]);
+
+	const testSearxng = async () => {
+		searchTestRequest.current?.controller.abort();
+		const id = ++searchTestSeq.current;
+		const controller = new AbortController();
+		searchTestRequest.current = { id, controller };
+		setSearchTest("pending");
+		setSearchTestError(null);
+		try {
+			const res = await fetch("/api/search", { method: "POST", signal: controller.signal });
+			const body = (await res.json()) as { ok?: boolean; error?: string };
+			if (id !== searchTestSeq.current || controller.signal.aborted) return;
+			if (res.ok && body.ok) setSearchTest("ok");
+			else {
+				setSearchTest("failed");
+				setSearchTestError(body.error || "Connection test failed.");
+			}
+		} catch {
+			if (id !== searchTestSeq.current || controller.signal.aborted) return;
+			setSearchTest("failed");
+			setSearchTestError("Connection test failed.");
+		} finally {
+			if (searchTestRequest.current?.id === id) searchTestRequest.current = null;
+		}
+	};
 
 	// The dropdown contract (the chat model selector's, mirrored): any
 	// click outside the open menu — or an Esc — closes it. Esc is CLAIMED
@@ -566,13 +656,14 @@ export function AgentSection({
 		return outcome;
 	}
 
-		/** The search-engine menu row — label + the quiet live-key mark. */
+		/** The search-engine menu row — label + the quiet live-config mark. */
 	const engineOption = (
 		id: SearchEngineId | "auto",
 		label: string,
 		active: boolean,
 		live: boolean | null,
 		onPick: () => void,
+		authLabel: "key" | "URL" = "key",
 	) => (
 		<button
 			key={id}
@@ -585,7 +676,7 @@ export function AgentSection({
 		>
 			<span>{label}</span>
 			<span className="text-muted-foreground">
-				{live === null ? (active && <span aria-hidden>✓</span>) : live ? <span aria-hidden>✓ key</span> : <span aria-hidden>· no key</span>}
+				{live === null ? (active && <span aria-hidden>✓</span>) : live ? <span aria-hidden>✓ {authLabel}</span> : <span aria-hidden>· no {authLabel}</span>}
 			</span>
 		</button>
 	);
@@ -877,48 +968,96 @@ export function AgentSection({
 				})()}
 				{(() => {
 					const engine = agent?.search?.engine ?? null;
-					const anyKey = SEARCH_ENGINES.some(({ id }) => engineKeys[id] === true);
+					const endpoint = agent?.search?.endpoint ?? "";
+					const committedEndpoint = normalizeSearchEndpoint(endpoint);
+					const hasKey = SEARCH_ENGINES.some(({ id }) => engineKeys[id] === true);
+					const hasEndpoint = Boolean(committedEndpoint);
+					const draftEndpoint = searchEndpointDraft ?? endpoint;
+					const draftMatchesEndpoint = normalizeSearchEndpoint(draftEndpoint) === committedEndpoint;
+					const configured = hasKey || hasEndpoint || engine === "searxng";
 					const open = openMenu?.target === "search";
 					return (
-						<SettingsRow
-							label="Search engine"
-							hint={search?.reason ?? undefined}
-							testid="search-engine-row"
-							dimmed={!anyKey}
-						>
-							<span ref={open ? menuAnchorRef : undefined} className="relative flex items-center gap-2">
-								<MenuTrigger
-									value={SEARCH_ENGINES.find(({ id }) => id === engine)?.label ?? ""}
-									emptyLabel="Automatic"
-									ariaLabel="Search engine"
-									testid="search-engine-trigger"
-									open={open}
-									onClick={() => setOpenMenu(open ? null : { target: "search", kind: "engine" })}
-									widthClass="min-w-20"
-									disabled={!anyKey}
-								/>
-								{open && (
-									<MenuShell
-										preferredSide="down"
-											anchorTestid="search-engine-trigger"
-										testid="search-engine-menu"
-										onClose={() => { setOpenMenu(null); return "closed"; }}
-										menuClass="flex w-44 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
-									>
-										{engineOption("auto", "Automatic", engine === null, null, () => {
-											onSectionChange(composeSearchEngine(agent, null));
-											setOpenMenu(null);
-										})}
-										{SEARCH_ENGINES.map(({ id, label }) =>
-											engineOption(id, label, engine === id, engineKeys[id] ?? false, () => {
-												onSectionChange(composeSearchEngine(agent, id));
+						<>
+							<SettingsRow
+								label="Search engine"
+								hint={search?.reason ?? undefined}
+								testid="search-engine-row"
+								dimmed={!configured}
+							>
+								<span ref={open ? menuAnchorRef : undefined} className="relative flex items-center gap-2">
+									<MenuTrigger
+										value={SEARCH_ENGINES.find(({ id }) => id === engine)?.label ?? ""}
+										emptyLabel="Automatic"
+										ariaLabel="Search engine"
+										testid="search-engine-trigger"
+										open={open}
+										onClick={() => setOpenMenu(open ? null : { target: "search", kind: "engine" })}
+										widthClass="min-w-20"
+									/>
+									{open && (
+										<MenuShell
+											preferredSide="down"
+												anchorTestid="search-engine-trigger"
+											testid="search-engine-menu"
+											onClose={() => { setOpenMenu(null); return "closed"; }}
+											menuClass="flex w-44 flex-col gap-0.5 rounded-xl border border-border bg-card p-2 text-xs shadow-xl"
+										>
+											{engineOption("auto", "Automatic", engine === null, null, () => {
+												onSectionChange(composeSearchEngine(agent, null));
 												setOpenMenu(null);
-											}),
-										)}
-									</MenuShell>
-								)}
-							</span>
-						</SettingsRow>
+											})}
+											{SEARCH_ENGINES.map(({ id, label }) => {
+												const live = id === "searxng" ? hasEndpoint : engineKeys[id] === true;
+												return engineOption(id, label, engine === id, live, () => {
+													onSectionChange(composeSearchEngine(agent, id));
+													setOpenMenu(null);
+												}, id === "searxng" ? "URL" : "key");
+											})}
+										</MenuShell>
+									)}
+								</span>
+							</SettingsRow>
+							{engine === "searxng" && (
+								<div data-testid="search-endpoint-row" className="flex min-w-0 flex-col gap-1 pl-3">
+									<div data-testid="search-endpoint-controls" className="flex min-w-0 flex-wrap items-center gap-2">
+										<CommitInput
+											value={endpoint}
+											placeholder="https://searxng.example.org"
+											ariaLabel="SearXNG endpoint URL"
+											testid="search-endpoint-input"
+											className="min-w-0 flex-1 sm:flex-none"
+											onEdit={editSearchEndpoint}
+											onCommit={(value) => {
+												const normalized = normalizeSearchEndpoint(value);
+												if (value.trim() && !normalized) {
+													clearSearchTest();
+													setSearchEndpointError("Enter an http(s) URL without credentials or a query string.");
+													return false;
+												}
+												setSearchEndpointError(null);
+												return onSectionChange(composeSearchEndpoint(agent, normalized));
+											}}
+										/>
+										<Button
+											type="button"
+											size="xs"
+											variant="outline"
+											data-testid="search-endpoint-test"
+											disabled={!hasEndpoint || !draftMatchesEndpoint || searchTest === "pending"}
+											onClick={() => void testSearxng()}
+										>
+											{searchTest === "pending" ? "Testing…" : "Test connection"}
+										</Button>
+									</div>
+									{searchEndpointError && <p role="alert" data-testid="search-endpoint-error" className="text-xs text-error">{searchEndpointError}</p>}
+									{searchTest !== "idle" && searchTest !== "pending" && (
+										<p role="status" data-testid="search-endpoint-status" className={searchTest === "failed" ? "text-xs text-error" : "text-xs text-muted-foreground"}>
+											{searchTest === "ok" ? "Connection OK." : searchTestError}
+										</p>
+									)}
+								</div>
+							)}
+						</>
 					);
 				})()}
 			</SettingsGroup>

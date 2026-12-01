@@ -63,6 +63,24 @@ describe("resolveSettings", () => {
 		assert.deepEqual(eff.graph, { enabled: true, rendering: true, extractionChunkTokens: 4096 });
 	});
 
+	it("SearXNG endpoint resolves as an independent search passthrough", () => {
+		const eff = resolveSettings({
+			version: 1,
+			agent: { search: { engine: "searxng", endpoint: "https://searxng.example.org" } },
+		});
+		assert.deepEqual(eff.agent.search, { engine: "searxng", endpoint: "https://searxng.example.org" });
+		const switched = resolveSettings(sanitizeUserSettings({
+			version: 1,
+			agent: { search: { engine: "brave", endpoint: "https://searxng.example.org" } },
+		}));
+		assert.deepEqual(switched.agent.search, { engine: "brave", endpoint: "https://searxng.example.org" }, "switching engines keeps the endpoint");
+		const invalid = resolveSettings(sanitizeUserSettings({
+			version: 1,
+			agent: { search: { engine: "searxng", endpoint: "https://user:pass@searxng.example.org" } },
+		}));
+		assert.deepEqual(invalid.agent.search, { engine: "searxng" }, "invalid stored endpoints drop; the pin survives");
+	});
+
 	it("explicit record values win over every factory default", () => {
 		const record: UserSettings = {
 			version: 1,

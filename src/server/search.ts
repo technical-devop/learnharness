@@ -19,12 +19,180 @@
  * tool depends on the PORT only and tests never touch the network.
  */
 
-import { SEARCH_ENGINES, type SearchEngineId, type SearchHit, type SearchProvider, type SearchStatus } from "../core/search.ts";
+import { SEARCH_ENGINES, normalizeSearchEndpoint, type SearchEngineId, type SearchHit, type SearchProvider, type SearchStatus } from "../core/search.ts";
 import { keyValue } from "./keys.ts";
 import { effectiveSettings } from "./stores.ts";
 
 /** The wire-callable shape the adapters close over (tests inject a stub). */
 type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
+
+const SEARXNG_TIMEOUT_MS = 30_000;
+/** Bound the JSON body before parsing: a search page should never be huge,
+ *  and an untrusted/private instance must not be able to exhaust memory. */
+const MAX_SEARXNG_RESPONSE_BYTES = 2 * 1024 * 1024;
+/** Bound the result rows the adapter maps, regardless of `count`. */
+const MAX_SEARXNG_RESULTS = 20;
+/** Bound one mapped row so a hostile instance cannot turn a title or URL into
+ *  an unbounded tool result. Overlong URLs are dropped rather than truncated
+ *  (a truncated URL is not a usable source); titles are clipped. */
+const MAX_SEARCH_TITLE_CHARS = 300;
+const MAX_SEARCH_URL_CHARS = 2_048;
+/** Bound the whole SearXNG payload after per-row limits are applied. */
+const MAX_SEARXNG_AGGREGATE_CHARS = 32 * 1024;
+
+/** A SearXNG failure whose message is already safe to show. Raw fetch/stream
+ *  exceptions are replaced so response bodies, credentials or injected error
+ *  text cannot reach the agent or the settings route. */
+class SearxngError extends Error {}
+
+/** Release a response body we will not read (early non-OK, redirect, declared
+ *  oversize). Cancellation is initiated but never awaited: a broken body must
+ *  not keep the error path pending, and attaching the catch keeps a rejecting
+ *  cancel from becoming an unhandled rejection. */
+function cancelResponseBody(response: Response): void {
+	try {
+		const cancellation = response.body?.cancel();
+		void cancellation?.catch(() => {});
+	} catch {
+		/* already consumed or closed */
+	}
+}
+
+/** Read a response body with a hard byte ceiling. */
+async function readBoundedText(response: Response, maxBytes: number, label: string): Promise<string> {
+	const declared = Number(response.headers.get("content-length") ?? 0);
+	if (declared > maxBytes) {
+		cancelResponseBody(response);
+		throw new SearxngError(`${label} search API response is too large`);
+	}
+	const reader = response.body?.getReader();
+	if (!reader) return "";
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		if (!value) continue;
+		total += value.byteLength;
+		if (total > maxBytes) {
+			// Fire-and-forget: a nonresolving/rejecting cancel must not delay
+			// the oversize error or create an unhandled rejection.
+			try {
+				const cancellation = reader.cancel();
+				void cancellation.catch(() => {});
+			} catch {
+				/* already closed */
+			}
+			throw new SearxngError(`${label} search API response is too large`);
+		}
+		chunks.push(value);
+	}
+	const merged = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		merged.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return new TextDecoder().decode(merged);
+}
+
+/** A SearXNG instance's base URL plus the JSON search route. The endpoint was
+ *  validated/normalized at the settings seam; this function still refuses to
+ *  emit anything but http(s) to keep a stale record from degrading. */
+function searxngSearchUrl(endpoint: string, query: string, count: number): string {
+	const normalized = normalizeSearchEndpoint(endpoint);
+	if (!normalized) throw new SearxngError("SearXNG search API has an invalid endpoint");
+	const base = new URL(normalized);
+	const basePath = base.pathname.replace(/\/+$/, "");
+	const url = new URL(`${base.origin}${basePath}/search`);
+	url.searchParams.set("q", query);
+	url.searchParams.set("format", "json");
+	url.searchParams.set("pageno", "1");
+	// Deliberately no `safesearch` parameter: an instance's own default wins.
+	// The adapter must not weaken or guess a policy on the admin's behalf.
+	// SearXNG has no result-count parameter; the caller's count is enforced
+	// after parsing so the request stays a normal instance query.
+	void count;
+	return url.toString();
+}
+
+/** SearXNG: GET <configured endpoint>/search?q=…&format=json. The endpoint is
+ *  explicit admin configuration (private/tailnet hosts allowed by choice),
+ *  never model-supplied. Redirects are refused (and their bodies released),
+ *  URL credentials are rejected at the settings seam, and response bytes,
+ *  result rows, titles, URLs, snippets, aggregate size and time are bounded.
+ *  The instance's own safesearch default is left untouched. Errors never echo
+ *  the response body, the endpoint, or a raw fetch/stream exception. */
+export function searxngProvider(endpoint: string, fetchFn: FetchLike = fetch): SearchProvider {
+	return {
+		id: "searxng",
+		async search(query: string, count: number): Promise<SearchHit[]> {
+			const url = searxngSearchUrl(endpoint, query, count);
+			let resp: Response;
+			try {
+				resp = await fetchFn(url, {
+					headers: { accept: "application/json" },
+					redirect: "manual",
+					signal: AbortSignal.timeout(SEARXNG_TIMEOUT_MS),
+				});
+			} catch {
+				throw new SearxngError("SearXNG search API request failed");
+			}
+			if (!resp.ok) {
+				cancelResponseBody(resp);
+				if (resp.status >= 300 && resp.status < 400) {
+					throw new SearxngError(`SearXNG search API ${resp.status}: redirects are not followed`);
+				}
+				throw new SearxngError(`SearXNG search API ${resp.status}`);
+			}
+			let text: string;
+			try {
+				text = await readBoundedText(resp, MAX_SEARXNG_RESPONSE_BYTES, "SearXNG");
+			} catch (err) {
+				if (err instanceof SearxngError) throw err;
+				throw new SearxngError("SearXNG search API response could not be read");
+			}
+			let data: unknown;
+			try {
+				data = JSON.parse(text);
+			} catch {
+				throw new SearxngError("SearXNG search API returned an invalid response");
+			}
+			if (!data || typeof data !== "object" || !Array.isArray((data as { results?: unknown }).results)) {
+				throw new SearxngError("SearXNG search API returned an invalid response");
+			}
+			const limit = Math.min(MAX_SEARXNG_RESULTS, Math.max(1, Math.floor(count)));
+			const hits: SearchHit[] = [];
+			let aggregate = 0;
+			for (const result of (data as { results: unknown[] }).results) {
+				if (hits.length >= limit) break;
+				if (!result || typeof result !== "object") continue;
+				const row = result as { title?: unknown; url?: unknown; content?: unknown };
+				const [hit] = searxngHit(row.title, row.url, row.content);
+				if (!hit) continue;
+				const size = hit.title.length + hit.url.length + hit.snippet.length;
+				if (aggregate + size > MAX_SEARXNG_AGGREGATE_CHARS) break;
+				aggregate += size;
+				hits.push(hit);
+			}
+			return hits;
+		},
+	};
+}
+
+/** The settings/UI connection test: one tiny query through the exact adapter
+ *  path. Returns a sanitized result; never throws into the route. */
+export async function testSearxngConnection(
+	endpoint: string,
+	fetchFn: FetchLike = fetch,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+	try {
+		await searxngProvider(endpoint, fetchFn).search("connection test", 1);
+		return { ok: true };
+	} catch (err) {
+		return { ok: false, error: err instanceof SearxngError ? err.message : "SearXNG connection test failed" };
+	}
+}
 
 /** Tavily: POST https://api.tavily.com/search — Bearer auth in the
  *  Authorization header (the current documented scheme; the legacy
@@ -225,12 +393,29 @@ function searchHit(title: unknown, url: unknown, snippet: unknown): SearchHit[] 
 	}];
 }
 
+/** The SearXNG mapping adds its own row bounds on top of the shared contract.
+ *  Other engines keep their prior behavior: only this adapter clips titles and
+ *  drops overlong URLs (a truncated URL is not a usable source). */
+function searxngHit(title: unknown, url: unknown, snippet: unknown): SearchHit[] {
+	if (typeof url !== "string" || url.length > MAX_SEARCH_URL_CHARS) return [];
+	const [hit] = searchHit(title, url, snippet);
+	if (!hit) return [];
+	return [{ ...hit, title: hit.title.slice(0, MAX_SEARCH_TITLE_CHARS) }];
+}
+
 /** The engine's key (env-or-file; env wins) — null when the engine is
- *  not keyed, which by owner decision means NOT LIVE. */
+ *  not keyed, which by owner decision means NOT LIVE. SearXNG has no key. */
 function engineKey(id: SearchEngineId): string | null {
 	const envVar = SEARCH_ENGINES.find((e) => e.id === id)?.envVar;
 	const value = envVar ? keyValue(envVar) : undefined;
 	return value ? value : null;
+}
+
+/** Whether an engine is configured. Keyed engines need their key; SearXNG
+ *  needs its explicit endpoint URL. */
+function engineConfigured(id: SearchEngineId, keys: Partial<Record<SearchEngineId, string | undefined>>, endpoint: string | null | undefined): boolean {
+	if (id === "searxng") return Boolean(normalizeSearchEndpoint(endpoint ?? ""));
+	return Boolean(keys[id]);
 }
 
 /** Every engine's live key, read fresh (the resolver's input). */
@@ -244,44 +429,63 @@ function engineKeys(): Partial<Record<SearchEngineId, string>> {
 }
 
 /** Resolve the search state PURELY from the given pins (testable): the
- *  explicit engine (if pinned) wins but must be keyed; absent pin → first
- *  keyed engine in preference order. Never throws. */
+ *  explicit engine (if pinned) wins but must be configured; absent pin →
+ *  first configured engine in preference order. Never throws. SearXNG is
+ *  keyless and configured by `endpoint`; it stays last so adding it does not
+ *  change existing precedence. */
 export function resolveSearchEngineFor(
 	pinned: SearchEngineId | undefined,
 	/** Per-engine live keys (absent engine = absent property is fine). */
 	keys: Partial<Record<SearchEngineId, string | undefined>>,
+	/** The explicit SearXNG base URL, when configured. */
+	endpoint?: string | null,
 ): SearchStatus & { key: string | null } {
-	const pinnedKey = pinned ? keys[pinned] ?? null : null;
 	if (pinned) {
-		if (!pinnedKey) {
-			return {
-				available: false,
-				engine: null,
-				reason: `search engine is set to "${pinned}" but its API key is missing — set the ${SEARCH_ENGINES.find((e) => e.id === pinned)?.envVar} key`,
-				key: null,
-			};
+		if (!engineConfigured(pinned, keys, endpoint)) {
+			const reason = pinned === "searxng"
+				? `search engine is set to "searxng" but its endpoint URL is missing — set the SearXNG URL`
+				: `search engine is set to "${pinned}" but its API key is missing — set the ${SEARCH_ENGINES.find((e) => e.id === pinned)?.envVar} key`;
+			return { available: false, engine: null, reason, key: null };
 		}
-		return { available: true, engine: pinned, reason: `search engine: ${pinned} (chosen)`, key: pinnedKey };
+		const key = pinned === "searxng" ? null : keys[pinned] ?? null;
+		return {
+			available: true,
+			engine: pinned,
+			reason: pinned === "searxng" ? "search engine: searxng (chosen, configured endpoint)" : `search engine: ${pinned} (chosen)`,
+			key,
+		};
 	}
 	for (const { id } of SEARCH_ENGINES) {
-		const key = keys[id] ?? null;
-		if (key) return { available: true, engine: id, reason: `search engine: ${id} (auto)`, key };
+		if (!engineConfigured(id, keys, endpoint)) continue;
+		const key = id === "searxng" ? null : keys[id] ?? null;
+		return {
+			available: true,
+			engine: id,
+			reason: id === "searxng" ? "search engine: searxng (auto, configured endpoint)" : `search engine: ${id} (auto)`,
+			key,
+		};
 	}
 	return {
 		available: false,
 		engine: null,
-		reason: "no search engine configured — set a Tavily, Brave, Exa, Firecrawl, or Ollama search API key",
+		reason: "no search engine configured — set a Tavily, Brave, Exa, Firecrawl, or Ollama search API key, or a SearXNG endpoint URL",
 		key: null,
 	};
 }
 
+/** The live SearXNG endpoint (normalized settings value, or null). */
+function searchEndpoint(): string | null {
+	return normalizeSearchEndpoint(effectiveSettings().agent.search?.endpoint ?? "");
+}
+
 /** The live search state (the honest availability signal): reads the
- *  settings record's pin + the auth store fresh each call, so a key saved
- *  mid-session activates on the next check (no restart). */
+ *  settings record's pin/endpoint + the auth store fresh each call, so a key
+ *  or endpoint saved mid-session activates on the next check (no restart). */
 export function searchStatus(): SearchStatus {
 	const { available, engine, reason } = resolveSearchEngineFor(
 		effectiveSettings().agent.search?.engine,
 		engineKeys(),
+		searchEndpoint(),
 	);
 	return { available, engine, reason };
 }
@@ -295,8 +499,11 @@ export function searchAvailable(): boolean {
  *  the tool layer (Teacher stream) calls this once per search, so key
  *  rotations take effect immediately. */
 export function searchProvider(): SearchProvider | null {
-	const resolved = resolveSearchEngineFor(effectiveSettings().agent.search?.engine, engineKeys());
-	if (!resolved.available || !resolved.key) return null;
+	const endpoint = searchEndpoint();
+	const resolved = resolveSearchEngineFor(effectiveSettings().agent.search?.engine, engineKeys(), endpoint);
+	if (!resolved.available) return null;
+	if (resolved.engine === "searxng") return endpoint ? searxngProvider(endpoint) : null;
+	if (!resolved.key) return null;
 	switch (resolved.engine) {
 		case "tavily":
 			return tavilyProvider(resolved.key);

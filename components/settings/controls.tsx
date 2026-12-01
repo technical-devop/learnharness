@@ -253,6 +253,7 @@ export function CommitInput({
 	value,
 	placeholder,
 	onCommit,
+	onEdit,
 	ariaLabel,
 	testid,
 	type = "text",
@@ -260,6 +261,7 @@ export function CommitInput({
 	min,
 	max,
 	step,
+	className,
 }: {
 	/** "" = unset (the factory default). Mirrors the STORED record —
 	 *  after a clamped/normalized commit this flows back and the field
@@ -268,6 +270,9 @@ export function CommitInput({
 	value: string;
 	placeholder?: string;
 	onCommit: (next: string) => SettingsCommitResult;
+	/** Fires as soon as the draft changes (before any commit) so callers can
+	 *  invalidate results derived from the previously committed value. */
+	onEdit?: (value: string) => void;
 	ariaLabel: string;
 	testid?: string;
 	type?: "text" | "number";
@@ -275,6 +280,9 @@ export function CommitInput({
 	min?: number;
 	max?: number;
 	step?: number;
+	/** Width/response overrides; merged last so callers can make the field
+	 *  shrink inside narrow rows without changing the shared defaults. */
+	className?: string;
 }) {
 	// Keep the native editing buffer: number inputs can display an incomplete
 	// token while exposing value="" and badInput=true. Writing a controlled
@@ -329,9 +337,10 @@ export function CommitInput({
 			min={min}
 			max={max}
 			step={step}
-			onInput={() => {
+			onInput={(event) => {
 				dirty.current = true;
 				revision.current++;
+				onEdit?.(event.currentTarget.value);
 			}}
 			onBlur={(e) => { void commit(e.currentTarget); }}
 			onKeyDown={(e) => {
@@ -342,7 +351,10 @@ export function CommitInput({
 					e.currentTarget.blur();
 				}
 			}}
-			className="h-7 w-40 rounded-sm border border-border bg-background px-2 font-ui text-xs text-foreground outline-none placeholder:text-muted-foreground/60"
+			className={cn(
+				"h-7 w-40 rounded-sm border border-border bg-background px-2 font-ui text-xs text-foreground outline-none placeholder:text-muted-foreground/60",
+				className,
+			)}
 		/>
 	);
 }
